@@ -371,6 +371,33 @@ class GitLabAPI:
                 return False
             raise
 
+
+    def unprotect_branch(self, project_id: int, branch: str) -> bool:
+        """Remove project-level protection for a branch if it exists.
+
+        Mirror projects are managed by this gateway. If GitLab initializes a
+        branch as the default branch, it can also protect it according to the
+        instance/group defaults. Later mirror updates need force-push semantics,
+        so the gateway must be able to remove that protection for mirror refs.
+        Returns True when a protection rule was removed, False when there was no
+        matching protected branch. Authorization/policy errors are raised.
+        """
+        encoded = quote(branch, safe="")
+        try:
+            self._request("DELETE", f"/projects/{project_id}/protected_branches/{encoded}", ok=(204, 200))
+            return True
+        except GitLabAPIError as e:
+            if e.status == 404:
+                return False
+            raise
+
+    def try_unprotect_branch(self, project_id: int, branch: str) -> str | None:
+        try:
+            self.unprotect_branch(project_id, branch)
+            return None
+        except (GitLabAPIError, HTTPError) as e:
+            return self._http_error_text(e)
+
     def delete_branch(self, project_id: int, branch: str) -> None:
         encoded = quote(branch, safe="")
         try:
