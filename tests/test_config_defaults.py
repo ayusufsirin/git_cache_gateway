@@ -66,3 +66,32 @@ retry_backoff_multiplier = 1.5
     assert cfg.git.operation_retries == 5
     assert cfg.git.retry_backoff_seconds == 0.5
     assert cfg.git.retry_backoff_multiplier == 1.5
+
+
+def test_default_state_sqlite_path(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[gitlab]
+base_url = "https://gitlab.example.local"
+
+[cache]
+workdir = "/tmp/git-cache-test"
+""")
+    cfg = load_config(cfg_path)
+    assert cfg.state.backend == "sqlite"
+    assert str(cfg.state.sqlite_path) == "/tmp/git-cache-test/state.db"
+
+
+def test_custom_state_config(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[gitlab]
+base_url = "https://gitlab.example.local"
+
+[state]
+backend = "none"
+sqlite_path = "/custom/state.db"
+""")
+    cfg = load_config(cfg_path)
+    assert cfg.state.backend == "none"
+    assert str(cfg.state.sqlite_path) == "/custom/state.db"

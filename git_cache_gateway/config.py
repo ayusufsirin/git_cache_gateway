@@ -85,6 +85,17 @@ class GitConfig:
     retry_backoff_seconds: float = 5.0
     retry_backoff_multiplier: float = 2.0
 
+
+
+@dataclass(frozen=True)
+class StateConfig:
+    # Persistent operational state. SQLite is enough for a single gateway
+    # container, and the path should be on the persistent cache volume.
+    # Set backend = "none" to disable persistence.
+    backend: str = "sqlite"
+    sqlite_path: Path = Path("/var/cache/git-cache-gateway/state.db")
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     listen_host: str = "0.0.0.0"
@@ -130,6 +141,7 @@ class Config:
     upstream: UpstreamConfig = field(default_factory=UpstreamConfig)
     tls: TLSConfig = field(default_factory=TLSConfig)
     git: GitConfig = field(default_factory=GitConfig)
+    state: StateConfig = field(default_factory=StateConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
     background: BackgroundConfig = field(default_factory=BackgroundConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -219,6 +231,13 @@ def load_config(path: str | Path | None = None) -> Config:
         retry_backoff_multiplier=max(1.0, float(_get(raw, "git", "retry_backoff_multiplier", default=2.0))),
     )
 
+    state_backend = str(_get(raw, "state", "backend", default="sqlite")).lower().strip()
+    state_sqlite_raw = str(_get(raw, "state", "sqlite_path", default="")).strip()
+    state = StateConfig(
+        backend=state_backend,
+        sqlite_path=Path(state_sqlite_raw) if state_sqlite_raw else cache.workdir / "state.db",
+    )
+
     server = ServerConfig(
         listen_host=str(_get(raw, "server", "listen_host", default="0.0.0.0")),
         listen_port=int(_get(raw, "server", "listen_port", default=8080)),
@@ -255,6 +274,7 @@ def load_config(path: str | Path | None = None) -> Config:
         upstream=upstream,
         tls=tls,
         git=git_cfg,
+        state=state,
         server=server,
         background=background,
         logging=logging_cfg,

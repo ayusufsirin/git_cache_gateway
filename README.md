@@ -243,6 +243,12 @@ redirect_include_token = false
 upstream_timeout_seconds = 3600
 max_request_body_bytes = 2147483648
 
+[state]
+# sqlite persists operational job/mirror status across container restarts.
+# Set backend = "none" to keep only in-memory runtime history.
+backend = "sqlite"
+sqlite_path = "/var/cache/git-cache-gateway/state.db"
+
 [background]
 enabled = true
 mirror_workers = 4
@@ -419,7 +425,16 @@ curl -X POST 'http://localhost:8080/retry-failed?provider=github.com&limit=5'
 curl -X POST 'http://localhost:8080/retry-failed?url=https%3A%2F%2Fgithub.com%2Fopenssl%2Fopenssl.git'
 ```
 
-The retry endpoint uses the in-memory recent failure history of the running process. After a container restart, use `git-cache-gateway ensure <url>` to retry a known repository, or wait for a future persistent state backend.
+Mirror status can be queried from the persistent state store:
+
+```bash
+curl http://localhost:8080/mirror-status | jq
+curl 'http://localhost:8080/mirror-status?unhealthy_only=true' | jq
+git-cache-gateway mirror-status
+git-cache-gateway mirror-status --unhealthy-only
+```
+
+Failed/completed job history and mirror health are persisted when `[state].backend = "sqlite"`, so `failed-jobs`, `retry-failed`, `/failed-jobs`, and `/statusz` remain useful after container restarts. Set `[state].backend = "none"` to keep only in-memory history.
 
 ---
 
@@ -573,6 +588,10 @@ Example Git rules:
 git config --global --add url."http://git-cache.example.local:8080/github.com/".insteadOf "https://github.com/"
 git config --global --add url."http://git-cache.example.local:8080/github.com/".insteadOf "git@github.com:"
 git config --global --add url."http://git-cache.example.local:8080/github.com/".insteadOf "ssh://git@github.com/"
+
+git config --global --add url."http://localhost:8080/github.com/".insteadOf "https://github.com/"
+git config --global --add url."http://localhost:8080/github.com/".insteadOf "git@github.com:"
+git config --global --add url."http://localhost:8080/github.com/".insteadOf "ssh://git@github.com/"
 ```
 
 To configure only GitLab.com:
@@ -880,6 +899,13 @@ Before using this with multiple users or CI runners:
 ---
 
 ## Version Notes
+
+### v0.2.20
+
+- Added `[state]` configuration with SQLite persistent operational state.
+- Persisted mirror job history and mirror health to `/var/cache/git-cache-gateway/state.db` by default.
+- `failed-jobs`, `retry-failed`, `/failed-jobs`, and `/statusz` can now use persisted history after restarts.
+- Added `/mirror-status` and `git-cache-gateway mirror-status` for persisted mirror health inspection.
 
 ### v0.2.16
 

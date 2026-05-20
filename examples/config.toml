@@ -58,6 +58,10 @@ redirect_include_token = false
 upstream_timeout_seconds = 3600
 max_request_body_bytes = 2147483648
 
+[state]
+backend = "sqlite"
+sqlite_path = "/var/cache/git-cache-gateway/state.db"
+
 [background]
 enabled = true
 mirror_workers = 4
