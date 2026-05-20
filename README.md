@@ -929,6 +929,46 @@ Before using this with multiple users or CI runners:
 
 ---
 
+
+## Rebuild SQLite State from GitLab Mirrors
+
+If `state.db` is deleted but the GitLab mirror registry still exists, rebuild
+operational mirror status with:
+
+```bash
+git-cache-gateway sync-state
+```
+
+This scans projects under the configured `[gitlab].root_group`, maps each mirror
+project back to its upstream URL, and inserts or updates SQLite `mirror_status`
+rows. It does not create or update Git repositories; it only rebuilds local
+operational state.
+
+Useful variants:
+
+```bash
+# Verify each internal mirror with git ls-remote before marking it healthy
+git-cache-gateway sync-state --verify
+
+# Also repair default_branch / advertised HEAD while syncing
+git-cache-gateway sync-state --verify --repair-default-branches
+
+# Offline/internal-only mode: do not contact upstream providers during repair
+git-cache-gateway sync-state --verify --repair-default-branches --no-upstream
+
+# Machine-readable output
+git-cache-gateway sync-state --json
+```
+
+Command boundaries:
+
+```text
+ensure                  create/update mirrors from upstream URLs
+repair-default-branches fix GitLab default_branch / advertised HEAD
+sync-state              rebuild SQLite mirror status from existing GitLab mirrors
+mirror-status           read persisted SQLite mirror status
+```
+
 ## Version Notes
 
 ### v0.2.21
