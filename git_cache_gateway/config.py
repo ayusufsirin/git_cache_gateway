@@ -49,6 +49,10 @@ class CacheConfig:
     update_if_older_than_seconds: int = 3600
     fail_on_update_error: bool = False
     enable_lfs: bool = False
+    # What to do when upstream LFS objects referenced by Git history are missing.
+    # fail: reject the mirror because it cannot be complete.
+    # allow_incomplete: disable GitLab LFS validation for this mirror and push Git refs anyway.
+    lfs_missing_policy: str = "allow_incomplete"
 
 
 @dataclass(frozen=True)
@@ -208,6 +212,7 @@ def load_config(path: str | Path | None = None) -> Config:
         update_if_older_than_seconds=int(_get(raw, "cache", "update_if_older_than_seconds", default=3600)),
         fail_on_update_error=bool(_get(raw, "cache", "fail_on_update_error", default=False)),
         enable_lfs=bool(_get(raw, "cache", "enable_lfs", default=False)),
+        lfs_missing_policy=str(_get(raw, "cache", "lfs_missing_policy", default="allow_incomplete")).strip().lower(),
     )
 
     upstream = UpstreamConfig(

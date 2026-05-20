@@ -22,6 +22,10 @@ class MirrorError(RuntimeError):
     pass
 
 
+class LFSIncompleteError(MirrorError):
+    pass
+
+
 class MirrorManager:
     """GitLab-backed mirror manager.
 
@@ -609,6 +613,247 @@ class MirrorManager:
         except Exception as e:
             self._mirror_log("mirror_init_branch_delete_failed remote=%s project=%s branch=%s error=%r", mapping.remote_url, mapping.gitlab_full_path, self.INIT_BRANCH, e)
 
+    @staticmethod
+    def _lfs_missing_push_error(stderr: str) -> bool:
+        text = stderr.lower()
+        return "lfs objects are missing" in text or "git lfs push --all" in text
+
+    @staticmethod
+    def _lfs_upstream_missing_object_error(stderr: str) -> bool:
+        text = stderr.lower()
+        return "object does not exist on the server" in text or "failed to fetch some objects" in text
+
+    @staticmethod
+    def _source_ref_from_refspec(refspec: str) -> str | None:
+        if refspec.startswith("+"):
+            refspec = refspec[1:]
+        if ":" not in refspec:
+            return None
+        src, _dst = refspec.split(":", 1)
+        if src.startswith("refs/heads/") or src.startswith("refs/tags/"):
+            return src
+        return None
+
+    def _git_lfs_available(self, mapping: RepoMapping, mirror_dir: Path) -> None:
+        version = self._run_git_with_retries(
+            ["lfs", "version"],
+            context=f"lfs version {mapping.remote_url}",
+            cwd=mirror_dir,
+            env_extra=self._upstream_git_env(),
+        )
+        if version.returncode != 0:
+            raise MirrorError(
+                f"Git LFS is required for {mapping.remote_url}, but git-lfs is unavailable\n"
+                f"stdout:\n{version.stdout}\nstderr:\n{version.stderr}"
+            )
+
+    def _sync_lfs_all_to_gitlab(self, mapping: RepoMapping, *, push_url: str, git_env: dict[str, str] | None) -> bool:
+        """Best-effort fast path: fetch/push all LFS objects for all refs.
+
+        Some upstream repositories contain historical LFS pointers whose objects
+        are no longer present on the upstream LFS server. In that case
+        `git lfs fetch --all` fails even though current branches may still be
+        mirrorable. The caller can then fall back to per-ref LFS sync.
+        """
+        mirror_dir = self.local_mirror_dir(mapping)
+        self._mirror_log("mirror_lfs_fetch_all_start remote=%s", mapping.remote_url)
+        lfs_fetch = self._run_git_with_retries(
+            ["lfs", "fetch", "--all"],
+            context=f"lfs fetch --all {mapping.remote_url}",
+            cwd=mirror_dir,
+            env_extra=self._upstream_git_env(),
+        )
+        if lfs_fetch.returncode != 0:
+            self._mirror_log(
+                "mirror_lfs_fetch_all_failed remote=%s missing_upstream_objects=%s stderr=%r",
+                mapping.remote_url,
+                self._lfs_upstream_missing_object_error(lfs_fetch.stderr),
+                lfs_fetch.stderr[-500:].strip(),
+            )
+            return False
+        self._mirror_log("mirror_lfs_fetch_all_done remote=%s", mapping.remote_url)
+
+        self._mirror_log("mirror_lfs_push_all_start remote=%s project=%s", mapping.remote_url, mapping.gitlab_full_path)
+        lfs_push = self._run_git_with_retries(
+            ["lfs", "push", "--all", push_url],
+            context=f"lfs push --all {mapping.remote_url}",
+            cwd=mirror_dir,
+            env_extra=git_env,
+        )
+        if lfs_push.returncode != 0:
+            self._mirror_log(
+                "mirror_lfs_push_all_failed remote=%s project=%s stderr=%r",
+                mapping.remote_url,
+                mapping.gitlab_full_path,
+                lfs_push.stderr[-500:].strip(),
+            )
+            return False
+        self._mirror_log("mirror_lfs_push_all_done remote=%s project=%s", mapping.remote_url, mapping.gitlab_full_path)
+        return True
+
+    def _sync_lfs_ref_to_gitlab(
+        self,
+        mapping: RepoMapping,
+        *,
+        push_url: str,
+        git_env: dict[str, str] | None,
+        ref: str,
+    ) -> bool:
+        mirror_dir = self.local_mirror_dir(mapping)
+        self._mirror_log("mirror_lfs_fetch_ref_start remote=%s ref=%s", mapping.remote_url, ref)
+        lfs_fetch = self._run_git_with_retries(
+            ["lfs", "fetch", "origin", ref],
+            context=f"lfs fetch {mapping.remote_url} {ref}",
+            cwd=mirror_dir,
+            env_extra=self._upstream_git_env(),
+        )
+        if lfs_fetch.returncode != 0:
+            self._mirror_log(
+                "mirror_lfs_fetch_ref_failed remote=%s ref=%s missing_upstream_objects=%s stderr=%r",
+                mapping.remote_url,
+                ref,
+                self._lfs_upstream_missing_object_error(lfs_fetch.stderr),
+                lfs_fetch.stderr[-500:].strip(),
+            )
+            return False
+
+        self._mirror_log("mirror_lfs_push_ref_start remote=%s project=%s ref=%s", mapping.remote_url, mapping.gitlab_full_path, ref)
+        lfs_push = self._run_git_with_retries(
+            ["lfs", "push", "--all", push_url, ref],
+            context=f"lfs push {mapping.remote_url} {ref}",
+            cwd=mirror_dir,
+            env_extra=git_env,
+        )
+        if lfs_push.returncode != 0:
+            self._mirror_log(
+                "mirror_lfs_push_ref_failed remote=%s project=%s ref=%s stderr=%r",
+                mapping.remote_url,
+                mapping.gitlab_full_path,
+                ref,
+                lfs_push.stderr[-500:].strip(),
+            )
+            return False
+        self._mirror_log("mirror_lfs_push_ref_done remote=%s project=%s ref=%s", mapping.remote_url, mapping.gitlab_full_path, ref)
+        return True
+
+    def _sync_lfs_to_gitlab(
+        self,
+        mapping: RepoMapping,
+        *,
+        push_url: str,
+        git_env: dict[str, str] | None,
+        refspecs: list[str],
+    ) -> list[str]:
+        """Fetch upstream LFS objects and upload them to the internal mirror.
+
+        Prefer a full LFS sync. If upstream has broken historical LFS pointers,
+        fall back to syncing each branch/tag ref independently and return only
+        the refspecs whose LFS objects could be fetched and pushed. This avoids
+        failing a whole mirror just because old/unneeded refs reference LFS
+        objects that the upstream server no longer has.
+        """
+        mirror_dir = self.local_mirror_dir(mapping)
+        self._git_lfs_available(mapping, mirror_dir)
+
+        if self._sync_lfs_all_to_gitlab(mapping, push_url=push_url, git_env=git_env):
+            return refspecs
+
+        self._mirror_log(
+            "mirror_lfs_per_ref_fallback remote=%s project=%s refs=%s",
+            mapping.remote_url,
+            mapping.gitlab_full_path,
+            len(refspecs),
+        )
+        good: list[str] = []
+        skipped: list[tuple[str, str]] = []
+        for spec in refspecs:
+            ref = self._source_ref_from_refspec(spec)
+            if ref is None:
+                skipped.append((spec, "unsupported_refspec"))
+                continue
+            if self._sync_lfs_ref_to_gitlab(mapping, push_url=push_url, git_env=git_env, ref=ref):
+                good.append(spec)
+            else:
+                skipped.append((spec, "lfs_sync_failed"))
+
+        for spec, reason in skipped[:20]:
+            self._mirror_log("mirror_lfs_skip_ref remote=%s refspec=%s reason=%s", mapping.remote_url, spec, reason)
+        if len(skipped) > 20:
+            self._mirror_log("mirror_lfs_skip_ref_more remote=%s count=%s", mapping.remote_url, len(skipped) - 20)
+
+        if not good:
+            raise LFSIncompleteError(
+                f"Git LFS sync failed for all refs in {mapping.remote_url}; "
+                "upstream LFS objects may be missing"
+            )
+        return good
+
+    def _allow_incomplete_lfs(self) -> bool:
+        policy = (self.cfg.cache.lfs_missing_policy or "fail").strip().lower()
+        return policy in {"allow", "allow_incomplete", "incomplete", "best_effort", "best-effort"}
+
+    def _allow_incomplete_lfs_push(self, mapping: RepoMapping, *, project) -> bool:
+        """Disable GitLab LFS validation so Git refs can still be cached.
+
+        Some upstream repositories contain LFS pointer files whose objects are no
+        longer available from the upstream LFS server. A complete LFS mirror is
+        impossible in that case. For a source-code cache, it is still useful to
+        mirror normal Git refs while clearly marking/logging that LFS content is
+        incomplete.
+        """
+        if not self._allow_incomplete_lfs():
+            return False
+        if project is None:
+            project = self.gitlab.get_project(mapping.gitlab_full_path)
+        if project is None:
+            return False
+        self._mirror_log(
+            "mirror_lfs_incomplete_allowed remote=%s project=%s policy=%s",
+            mapping.remote_url,
+            mapping.gitlab_full_path,
+            self.cfg.cache.lfs_missing_policy,
+        )
+        self.gitlab.set_project_lfs_enabled(project.id, False)
+        self._mirror_log(
+            "mirror_lfs_disabled remote=%s project=%s reason=upstream_lfs_objects_missing",
+            mapping.remote_url,
+            mapping.gitlab_full_path,
+        )
+        return True
+
+    def _push_ref_batch_with_recovery(
+        self,
+        mapping: RepoMapping,
+        *,
+        project,
+        push_url: str,
+        git_env: dict[str, str] | None,
+        batch_no: int,
+        batch: list[str],
+    ):
+        mirror_dir = self.local_mirror_dir(mapping)
+        result = self._run_git_with_retries(
+            ["push", push_url, *batch],
+            context=f"push {mapping.remote_url} batch={batch_no}",
+            cwd=mirror_dir,
+            env_extra=git_env,
+        )
+        if result.returncode != 0 and self._protected_branch_push_error(result.stderr):
+            self._mirror_log(
+                "mirror_push_protected_branch_recovery remote=%s project=%s batch=%s",
+                mapping.remote_url,
+                mapping.gitlab_full_path,
+                batch_no,
+            )
+            self._try_unprotect_push_branches(mapping, project, batch)
+            result = self._run_git_with_retries(
+                ["push", push_url, *batch],
+                context=f"push-after-unprotect {mapping.remote_url} batch={batch_no}",
+                cwd=mirror_dir,
+                env_extra=git_env,
+            )
+        return result
+
     def _push_local_mirror_to_gitlab(self, mapping: RepoMapping, *, project=None) -> None:
         mirror_dir = self.local_mirror_dir(mapping)
         push_url = inject_basic_auth(
@@ -633,45 +878,56 @@ class MirrorManager:
         if len(skipped) > 20:
             self._mirror_log("mirror_push_skip_ref_more remote=%s count=%s", mapping.remote_url, len(skipped) - 20)
 
-        for batch_no, batch in enumerate(self._batches(refspecs), start=1):
-            result = self._run_git_with_retries(
-                ["push", push_url, *batch],
-                context=f"push {mapping.remote_url} batch={batch_no}",
-                cwd=mirror_dir,
-                env_extra=git_env,
-            )
-            if result.returncode != 0 and self._protected_branch_push_error(result.stderr):
-                self._mirror_log(
-                    "mirror_push_protected_branch_recovery remote=%s project=%s batch=%s",
-                    mapping.remote_url,
-                    mapping.gitlab_full_path,
-                    batch_no,
+        lfs_synced = False
+        lfs_incomplete_allowed = False
+        if self.cfg.cache.enable_lfs:
+            try:
+                refspecs = self._sync_lfs_to_gitlab(mapping, push_url=push_url, git_env=git_env, refspecs=refspecs)
+                lfs_synced = True
+            except LFSIncompleteError:
+                if not self._allow_incomplete_lfs_push(mapping, project=project):
+                    raise
+                lfs_synced = True
+                lfs_incomplete_allowed = True
+
+        while True:
+            restart_after_lfs_sync = False
+            for batch_no, batch in enumerate(self._batches(refspecs), start=1):
+                result = self._push_ref_batch_with_recovery(
+                    mapping,
+                    project=project,
+                    push_url=push_url,
+                    git_env=git_env,
+                    batch_no=batch_no,
+                    batch=batch,
                 )
-                self._try_unprotect_push_branches(mapping, project, batch)
-                result = self._run_git_with_retries(
-                    ["push", push_url, *batch],
-                    context=f"push-after-unprotect {mapping.remote_url} batch={batch_no}",
-                    cwd=mirror_dir,
-                    env_extra=git_env,
-                )
-            if result.returncode != 0:
-                raise MirrorError(
-                    f"Failed to push mirror refs to GitLab {mapping.gitlab_http_url} batch={batch_no}\n"
-                    f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-                )
+                if result.returncode != 0 and not lfs_synced and self._lfs_missing_push_error(result.stderr):
+                    self._mirror_log(
+                        "mirror_push_lfs_missing_recovery remote=%s project=%s batch=%s",
+                        mapping.remote_url,
+                        mapping.gitlab_full_path,
+                        batch_no,
+                    )
+                    try:
+                        refspecs = self._sync_lfs_to_gitlab(mapping, push_url=push_url, git_env=git_env, refspecs=refspecs)
+                        lfs_synced = True
+                    except LFSIncompleteError:
+                        if not self._allow_incomplete_lfs_push(mapping, project=project):
+                            raise
+                        lfs_synced = True
+                        lfs_incomplete_allowed = True
+                    restart_after_lfs_sync = True
+                    break
+                if result.returncode != 0:
+                    raise MirrorError(
+                        f"Failed to push mirror refs to GitLab {mapping.gitlab_http_url} batch={batch_no}\n"
+                        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+                    )
+            if not restart_after_lfs_sync:
+                break
 
         self._mirror_log("mirror_push_done remote=%s project=%s refs=%s", mapping.remote_url, mapping.gitlab_full_path, len(refspecs))
         self._sync_gitlab_default_branch(mapping)
-
-        if self.cfg.cache.enable_lfs:
-            lfs_fetch = self._run_git_with_retries(["lfs", "fetch", "--all"], context=f"lfs fetch {mapping.remote_url}", cwd=mirror_dir, env_extra=self._upstream_git_env())
-            if lfs_fetch.returncode == 0:
-                lfs_push = self._run_git_with_retries(["lfs", "push", "--all", push_url], context=f"lfs push {mapping.remote_url}", cwd=mirror_dir, env_extra=git_env)
-                if lfs_push.returncode != 0:
-                    raise MirrorError(
-                        f"Git LFS push failed for {mapping.remote_url}\n"
-                        f"stdout:\n{lfs_push.stdout}\nstderr:\n{lfs_push.stderr}"
-                    )
 
     def mirror_once(self, mapping: RepoMapping, *, reason: str = "manual") -> str:
         """Clone/update upstream and push into GitLab once.
@@ -858,6 +1114,7 @@ class MirrorManager:
         lines.append(f"Git HTTP version: {self.cfg.git.http_version or '<git default>'}")
         lines.append(f"Git HTTP postBuffer: {self.cfg.git.post_buffer}")
         lines.append(f"Git operation retries: {self.cfg.git.operation_retries}")
+        lines.append(f"LFS missing policy: {self.cfg.cache.lfs_missing_policy}")
         lines.append(f"Git retry backoff seconds: {self.cfg.git.retry_backoff_seconds}")
         lines.append(f"State backend: {self.cfg.state.backend}")
         lines.append(f"State SQLite path: {self.cfg.state.sqlite_path}")

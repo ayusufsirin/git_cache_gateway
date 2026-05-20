@@ -271,6 +271,9 @@ class GitLabAPI:
     def set_project_visibility(self, project_id: int, visibility: str) -> None:
         self._request("PUT", f"/projects/{project_id}", data={"visibility": visibility}, ok=(200,))
 
+    def set_project_lfs_enabled(self, project_id: int, enabled: bool) -> None:
+        self._request("PUT", f"/projects/{project_id}", data={"lfs_enabled": enabled}, ok=(200,))
+
     def try_set_project_visibility(self, project: GitLabProject, visibility: str) -> str | None:
         try:
             self.set_project_visibility(project.id, visibility)

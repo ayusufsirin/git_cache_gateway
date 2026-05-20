@@ -95,3 +95,26 @@ sqlite_path = "/custom/state.db"
     cfg = load_config(cfg_path)
     assert cfg.state.backend == "none"
     assert str(cfg.state.sqlite_path) == "/custom/state.db"
+
+
+def test_default_lfs_missing_policy_allow_incomplete(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[gitlab]
+base_url = "https://gitlab.example.local"
+""")
+    cfg = load_config(cfg_path)
+    assert cfg.cache.lfs_missing_policy == "allow_incomplete"
+
+
+def test_custom_lfs_missing_policy(tmp_path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[gitlab]
+base_url = "https://gitlab.example.local"
+
+[cache]
+lfs_missing_policy = "fail"
+""")
+    cfg = load_config(cfg_path)
+    assert cfg.cache.lfs_missing_policy == "fail"

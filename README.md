@@ -222,6 +222,10 @@ lockdir = "/var/lock/git-cache-gateway"
 update_if_older_than_seconds = 3600
 fail_on_update_error = false
 enable_lfs = false
+lfs_missing_policy = "allow_incomplete"
+# When false, the gateway still auto-recovers if GitLab rejects a push with
+# "LFS objects are missing". Set true to proactively fetch/push LFS objects
+# before every branch/tag push.
 
 [git]
 # Git smart-HTTP tuning used by background mirror clone/update/push jobs.
@@ -989,6 +993,24 @@ list-mirrors            inventory persisted mirrors directly from SQLite
 ```
 
 ## Version Notes
+
+### v0.2.26
+
+- Added `lfs_missing_policy = "allow_incomplete"` for upstream repositories with broken or missing historical LFS objects.
+- When full/per-ref LFS sync cannot fetch any usable refs, the gateway can disable GitLab LFS validation for that mirror and push Git refs anyway.
+- This marks the mirror as a Git source-code cache with incomplete LFS content instead of failing the whole repository.
+
+### v0.2.25
+
+- Improved LFS recovery for upstream repositories with broken historical LFS objects.
+- If `git lfs fetch --all` fails because upstream LFS objects return 404, the gateway falls back to per-ref LFS fetch/push.
+- Branches/tags whose LFS objects can be fetched are mirrored; refs whose upstream LFS objects are unavailable are skipped with explicit logs.
+
+### v0.2.24
+
+- Added LFS-aware mirror push recovery.
+- When GitLab rejects branch updates because LFS objects are missing, the gateway now fetches and pushes LFS objects before retrying the ref push.
+- Changed proactive `[cache].enable_lfs = true` behavior to push LFS objects before branch/tag refs, avoiding GitLab pre-receive hook failures for LFS repositories.
 
 ### v0.2.23
 
