@@ -15,6 +15,7 @@ from .config import Config
 from .metrics import ServiceStats, prometheus_response
 from .mirror import MirrorManager
 from .scheduler import MirrorScheduler
+from .state import GatewayState, build_state
 from .urlmap import RepoMapping, map_gateway_path
 from .util import basic_auth_header, build_ssl_context, inject_basic_auth
 
@@ -68,6 +69,10 @@ class GitCacheGatewayHandler(BaseHTTPRequestHandler):
     @property
     def stats(self) -> ServiceStats:
         return self.server.stats  # type: ignore[attr-defined]
+
+    @property
+    def state(self) -> GatewayState:
+        return self.server.state  # type: ignore[attr-defined]
 
     def log_message(self, fmt: str, *args) -> None:
         self._access_log("http_message", message=repr(fmt % args))
@@ -132,6 +137,12 @@ class GitCacheGatewayHandler(BaseHTTPRequestHandler):
                 "recent_completed": snap.recent_completed,
                 "recent_failed": snap.recent_failed,
             },
+            "state": {
+                "backend": self.cfg.state.backend,
+                "enabled": self.state.enabled,
+                "sqlite_path": str(self.cfg.state.sqlite_path),
+                "recent_failed": self.scheduler.failed_jobs(limit=10),
+            },
             "server": {
                 "mode": self.cfg.server.mode,
                 "cache_miss_strategy": self.cfg.server.cache_miss_strategy,
@@ -195,6 +206,20 @@ class GitCacheGatewayHandler(BaseHTTPRequestHandler):
             params = parse_qs(parsed_req.query)
             limit = self._query_int(params, "limit", default=25)
             payload = {"ok": True, "version": __version__, "failed_jobs": self.scheduler.failed_jobs(limit=limit)}
+            status_for_metrics = 200
+            self._send_json(200, payload)
+            elapsed = time.perf_counter() - start
+            self.stats.observe_request(method=self.command, target=target_for_metrics, status=status_for_metrics, elapsed_seconds=elapsed)
+            self._access_log("request_end", id=req_id, status=200, elapsed_ms=f"{elapsed * 1000:.1f}")
+            return
+
+
+        if parsed_req.path in {"/mirror-status", "/admin/mirror-status"}:
+            params = parse_qs(parsed_req.query)
+            limit = self._query_int(params, "limit", default=25) or 25
+            unhealthy_only = (self._query_one(params, "unhealthy_only") or "").lower() in {"1", "true", "yes"}
+            records = self.state.list_mirror_status(limit=limit, unhealthy_only=unhealthy_only) if self.state.enabled else []
+            payload = {"ok": True, "version": __version__, "mirror_status": [r.to_dict() for r in records]}
             status_for_metrics = 200
             self._send_json(200, payload)
             elapsed = time.perf_counter() - start
@@ -438,13 +463,15 @@ def setup_logging(cfg: Config) -> None:
 def run_server(cfg: Config) -> None:
     setup_logging(cfg)
     mirrors = MirrorManager(cfg)
-    scheduler = MirrorScheduler(cfg, mirrors)
+    state = build_state(cfg)
+    scheduler = MirrorScheduler(cfg, mirrors, state=state)
     stats = ServiceStats()
     server = GitCacheGatewayHTTPServer((cfg.server.listen_host, cfg.server.listen_port), GitCacheGatewayHandler)
     server.cfg = cfg  # type: ignore[attr-defined]
     server.mirrors = mirrors  # type: ignore[attr-defined]
     server.scheduler = scheduler  # type: ignore[attr-defined]
     server.stats = stats  # type: ignore[attr-defined]
+    server.state = state  # type: ignore[attr-defined]
     LOG.info(
         "listening on %s:%s mode=%s cache_miss_strategy=%s mirror_workers=%s max_pending_jobs=%s",
         cfg.server.listen_host,
@@ -458,3 +485,4 @@ def run_server(cfg: Config) -> None:
         server.serve_forever()
     finally:
         scheduler.shutdown()
+        state.close()

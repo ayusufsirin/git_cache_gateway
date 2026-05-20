@@ -797,6 +797,8 @@ class MirrorManager:
         lines.append(f"Git HTTP postBuffer: {self.cfg.git.post_buffer}")
         lines.append(f"Git operation retries: {self.cfg.git.operation_retries}")
         lines.append(f"Git retry backoff seconds: {self.cfg.git.retry_backoff_seconds}")
+        lines.append(f"State backend: {self.cfg.state.backend}")
+        lines.append(f"State SQLite path: {self.cfg.state.sqlite_path}")
         lines.append(f"TLS CA file: {self.cfg.tls.ca_file or '<system>'}")
         lines.append(f"TLS CA path: {self.cfg.tls.ca_path or '<system>'}")
         if self.cfg.tls.ca_file:

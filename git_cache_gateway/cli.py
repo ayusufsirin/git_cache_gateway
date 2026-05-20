@@ -71,6 +71,13 @@ redirect_include_token = false
 upstream_timeout_seconds = 3600
 max_request_body_bytes = 2147483648
 
+
+[state]
+# sqlite stores operational job/mirror status under the persistent cache volume.
+# Set backend = "none" to disable persistent state.
+backend = "sqlite"
+sqlite_path = "/var/cache/git-cache-gateway/state.db"
+
 [background]
 enabled = true
 mirror_workers = 4
@@ -218,6 +225,29 @@ def cmd_retry_failed(args: argparse.Namespace) -> int:
             print(f"  - key={job.get('key')} remote={job.get('remote')} reason={job.get('reason')}")
     return 0 if not errors else 1
 
+
+
+def cmd_mirror_status(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    base = _gateway_admin_url(cfg, args.gateway_url)
+    payload = _http_json(
+        "GET",
+        base,
+        "/mirror-status",
+        {"limit": args.limit, "unhealthy_only": "true" if args.unhealthy_only else None},
+    )
+    if args.json:
+        _print_json(payload)
+        return 0
+    records = payload.get("mirror_status", [])
+    print(f"mirror_status={len(records)}")
+    for rec in records:
+        state = "healthy" if rec.get("healthy") else "unhealthy"
+        print(f"- key={rec.get('key')} state={state} remote={rec.get('remote')}")
+        if rec.get("last_error"):
+            print(f"  error={rec.get('last_error')}")
+    return 0
+
 def cmd_enforce_visibility(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     visibility = args.visibility or cfg.gitlab.visibility
@@ -360,6 +390,13 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--reason", default="manual-retry")
     rf.add_argument("--json", action="store_true")
     rf.set_defaults(func=cmd_retry_failed)
+
+    ms = sub.add_parser("mirror-status", help="show persisted mirror health/status from the running gateway")
+    ms.add_argument("--gateway-url", help="gateway admin base URL; default is GITCACHE_GATEWAY_ADMIN_URL or http://127.0.0.1:<listen_port>")
+    ms.add_argument("--limit", type=int, default=25)
+    ms.add_argument("--unhealthy-only", action="store_true")
+    ms.add_argument("--json", action="store_true")
+    ms.set_defaults(func=cmd_mirror_status)
 
     s = sub.add_parser("serve", help="run the HTTP cache gateway")
     s.set_defaults(func=cmd_serve)

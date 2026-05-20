@@ -18,6 +18,7 @@ from .metrics import (
     RecentJobRecord,
 )
 from .mirror import MirrorManager
+from .state import GatewayState, NoOpGatewayState
 from .urlmap import RepoMapping, map_remote_url
 
 LOG = logging.getLogger("git-cache-gateway.scheduler")
@@ -30,6 +31,7 @@ class ActiveJobRecord:
     reason: str
     submitted_at: float
     started_at: float | None = None
+    job_id: int | None = None
 
     def to_dict(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
@@ -41,6 +43,7 @@ class ActiveJobRecord:
             "started_at": self.started_at,
             "queue_wait_seconds": None if self.started_at is None else max(0.0, self.started_at - self.submitted_at),
             "running_seconds": None if self.started_at is None else max(0.0, now - self.started_at),
+            "job_id": self.job_id,
         }
 
 
@@ -61,9 +64,10 @@ class MirrorJobSnapshot:
 class MirrorScheduler:
     """Deduplicated bounded background mirror scheduler."""
 
-    def __init__(self, cfg: Config, mirrors: MirrorManager):
+    def __init__(self, cfg: Config, mirrors: MirrorManager, state: GatewayState | None = None):
         self.cfg = cfg
         self.mirrors = mirrors
+        self.state = state or NoOpGatewayState()
         self._executor = ThreadPoolExecutor(
             max_workers=cfg.background.mirror_workers,
             thread_name_prefix="mirror-worker",
@@ -81,6 +85,13 @@ class MirrorScheduler:
         self._recent_failed: list[RecentJobRecord] = []
         self._recent_limit = 25
         self._update_gauges_locked()
+
+    def _state_call(self, action: str, func, *args, default=None, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except Exception:
+            LOG.exception("state_%s_failed", action)
+            return default
 
     def submit(self, mapping: RepoMapping, *, reason: str) -> bool:
         if not self.cfg.background.enabled:
@@ -111,21 +122,30 @@ class MirrorScheduler:
                 return False
 
             self._submitted_total += 1
+            job_id = self._state_call(
+                "record_job_submitted",
+                self.state.record_job_submitted,
+                mapping,
+                reason=reason,
+                submitted_at=submitted_at,
+            )
             self._active_jobs[key] = ActiveJobRecord(
                 key=key,
                 remote=mapping.remote_url,
                 reason=reason,
                 submitted_at=submitted_at,
+                job_id=job_id,
             )
-            future = self._executor.submit(self._run_job, mapping, reason, submitted_at)
+            future = self._executor.submit(self._run_job, mapping, reason, submitted_at, job_id)
             self._pending[key] = future
             future.add_done_callback(lambda f, cache_key=key: self._done(cache_key, f))
             self._update_gauges_locked()
             LOG.info("mirror_job_submitted remote=%s reason=%s", mapping.remote_url, reason)
             return True
 
-    def _run_job(self, mapping: RepoMapping, reason: str, submitted_at: float) -> str:
+    def _run_job(self, mapping: RepoMapping, reason: str, submitted_at: float, job_id: int | None) -> str:
         started = time.time()
+        self._state_call("record_job_started", self.state.record_job_started, job_id, started_at=started)
         key = mapping.cache_key
         with self._lock:
             self._active_jobs[key] = ActiveJobRecord(
@@ -134,6 +154,7 @@ class MirrorScheduler:
                 reason=reason,
                 submitted_at=submitted_at,
                 started_at=started,
+                job_id=job_id,
             )
             self._update_gauges_locked()
         LOG.info(
@@ -155,8 +176,9 @@ class MirrorScheduler:
     def _done(self, key: str, future: Future[str]) -> None:
         finished = time.time()
         error: Exception | None = None
+        job_result: str | None = None
         try:
-            future.result()
+            job_result = future.result()
         except Exception as e:  # keep outside lock while formatting/logging
             error = e
 
@@ -185,6 +207,26 @@ class MirrorScheduler:
                 elapsed_seconds=elapsed,
                 error=repr(error) if error is not None else None,
             )
+            job_id = job.job_id if job else None
+            if error is None:
+                self._state_call(
+                    "record_job_completed",
+                    self.state.record_job_completed,
+                    job_id,
+                    finished_at=finished,
+                    elapsed_seconds=elapsed,
+                    gitlab_url=job_result,
+                )
+            else:
+                self._state_call(
+                    "record_job_failed",
+                    self.state.record_job_failed,
+                    job_id,
+                    finished_at=finished,
+                    elapsed_seconds=elapsed,
+                    error=repr(error),
+                )
+
             if error is None:
                 self._recent_completed.append(record)
                 self._recent_completed = self._recent_completed[-self._recent_limit :]
@@ -209,25 +251,73 @@ class MirrorScheduler:
         now = time.time()
         with self._lock:
             active_count = sum(1 for job in self._active_jobs.values() if job.started_at is not None)
-            return MirrorJobSnapshot(
-                active=active_count,
-                queued_or_running=len(self._pending),
-                submitted_total=self._submitted_total,
-                completed_total=self._completed_total,
-                failed_total=self._failed_total,
-                rejected_total=self._rejected_total,
-                deduplicated_total=self._deduplicated_total,
-                active_jobs=[job.to_dict(now) for job in self._active_jobs.values()],
-                recent_completed=[job.to_dict(now) for job in reversed(self._recent_completed)],
-                recent_failed=[job.to_dict(now) for job in reversed(self._recent_failed)],
-            )
+            queued_or_running = len(self._pending)
+            submitted_total = self._submitted_total
+            completed_total = self._completed_total
+            failed_total = self._failed_total
+            rejected_total = self._rejected_total
+            deduplicated_total = self._deduplicated_total
+            active_jobs = [job.to_dict(now) for job in self._active_jobs.values()]
 
+        return MirrorJobSnapshot(
+            active=active_count,
+            queued_or_running=queued_or_running,
+            submitted_total=submitted_total,
+            completed_total=completed_total,
+            failed_total=failed_total,
+            rejected_total=rejected_total,
+            deduplicated_total=deduplicated_total,
+            active_jobs=active_jobs,
+            recent_completed=self.completed_jobs(limit=self._recent_limit),
+            recent_failed=self.failed_jobs(limit=self._recent_limit),
+        )
 
-    def failed_jobs(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+    def completed_jobs(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Return recent completed mirror jobs, newest first."""
+        now = time.time()
+        limit_value = limit or self._recent_limit
+        if self.state.enabled:
+            jobs = self._state_call("list_completed_jobs", self.state.list_completed_jobs, limit=limit_value, default=None)
+            if jobs is not None:
+                return [job.to_dict(now) for job in jobs]
+        with self._lock:
+            jobs = list(reversed(self._recent_completed))
+            if limit is not None and limit > 0:
+                jobs = jobs[:limit]
+            return [job.to_dict(now) for job in jobs]
+
+    def failed_jobs(
+        self,
+        *,
+        limit: int | None = None,
+        url: str | None = None,
+        key: str | None = None,
+        provider: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return recent failed mirror jobs, newest first."""
         now = time.time()
+        limit_value = limit or self._recent_limit
+        if self.state.enabled:
+            jobs = self._state_call(
+                "list_failed_jobs",
+                self.state.list_failed_jobs,
+                limit=limit_value,
+                url=url,
+                key=key,
+                provider=provider,
+                default=None,
+            )
+            if jobs is not None:
+                return [job.to_dict(now) for job in jobs]
         with self._lock:
             jobs = list(reversed(self._recent_failed))
+            if url:
+                jobs = [job for job in jobs if job.remote == url]
+            if key:
+                jobs = [job for job in jobs if job.key == key]
+            if provider:
+                prefix = provider.lower() + "/"
+                jobs = [job for job in jobs if job.key.lower().startswith(prefix)]
             if limit is not None and limit > 0:
                 jobs = jobs[:limit]
             return [job.to_dict(now) for job in jobs]
@@ -249,8 +339,21 @@ class MirrorScheduler:
         with the desired URL or use a later persistent state backend.
         """
         provider = provider.lower() if provider else None
-        with self._lock:
-            candidates = list(reversed(self._recent_failed))
+        if self.state.enabled:
+            candidates = self._state_call(
+                "list_failed_jobs",
+                self.state.list_failed_jobs,
+                limit=limit or 100,
+                url=url,
+                key=key,
+                provider=provider,
+                default=None,
+            )
+            if candidates is None:
+                candidates = []
+        else:
+            with self._lock:
+                candidates = list(reversed(self._recent_failed))
 
         selected: list[RecentJobRecord] = []
         seen_remotes: set[str] = set()
