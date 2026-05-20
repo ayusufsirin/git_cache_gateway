@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import posixpath
 import shutil
 import time
 from pathlib import Path, PurePosixPath
@@ -706,6 +707,67 @@ class MirrorManager:
             self._touch_stamp(mapping)
             self._mirror_log("mirror_job_done reason=%s remote=%s project=%s", reason, mapping.remote_url, mapping.gitlab_full_path)
             return mapping.gitlab_http_url
+
+
+    def _resolve_submodule_url(self, parent: RepoMapping, raw_url: str) -> str:
+        """Resolve a .gitmodules URL to an absolute upstream URL.
+
+        Git supports relative submodule URLs such as ../lib.git. For the
+        prewarm/ensure workflow we only need to resolve them into the same
+        canonical provider URL shape used by the gateway. Normal runtime
+        submodule handling is still delegated to Git and url.insteadOf.
+        """
+        url = raw_url.strip()
+        if not url:
+            return url
+        if url.startswith("./") or url.startswith("../"):
+            repo_path = posixpath.normpath(posixpath.join(parent.repo_path, url)).strip("/")
+            if repo_path.startswith("../") or repo_path == "..":
+                raise MirrorError(f"Submodule URL escapes provider root: parent={parent.remote_url} url={raw_url}")
+            return f"{self.cfg.providers.default_scheme}://{parent.provider}/{repo_path}"
+        return url
+
+    def discover_submodule_urls(self, mapping: RepoMapping) -> list[tuple[str, str]]:
+        """Read .gitmodules from the local bare mirror and return (path, url).
+
+        This is used only by the CLI ensure --recursive/prewarm workflow. It is
+        intentionally not used on the HTTP request path, where Git handles
+        submodules normally and url.insteadOf sends each URL through the gateway.
+        """
+        mirror_dir = self.local_mirror_dir(mapping)
+        if not self._local_mirror_is_git_repo(mirror_dir):
+            return []
+
+        result = run(self._git_cmd("show", "HEAD:.gitmodules"), cwd=mirror_dir, check=False)
+        if result.returncode != 0 or not result.stdout.strip():
+            return []
+
+        modules: list[dict[str, str]] = []
+        current: dict[str, str] | None = None
+        for raw_line in result.stdout.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                if line.startswith('[submodule '):
+                    current = {}
+                    modules.append(current)
+                else:
+                    current = None
+                continue
+            if current is None or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            current[key.strip()] = value.strip()
+
+        discovered: list[tuple[str, str]] = []
+        for module in modules:
+            raw_url = module.get("url", "").strip()
+            if not raw_url:
+                continue
+            path = module.get("path", "").strip()
+            discovered.append((path, self._resolve_submodule_url(mapping, raw_url)))
+        return discovered
 
     def ensure(self, mapping: RepoMapping) -> str:
         """Blocking ensure for CLI and optional wait_for_mirror server mode."""

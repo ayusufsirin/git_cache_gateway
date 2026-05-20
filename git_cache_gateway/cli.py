@@ -124,18 +124,114 @@ def cmd_map(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_ensure(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    m = map_remote_url(
-        args.url,
+def _read_urls_from_file(path: str) -> list[str]:
+    urls: list[str] = []
+    file_path = Path(path).expanduser()
+    for line_no, raw_line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        urls.append(line)
+    return urls
+
+
+def _map_url_for_ensure(cfg, url: str):
+    return map_remote_url(
+        url,
         cfg.providers.hosts,
         cfg.gitlab.base_url,
         cfg.gitlab.root_group,
         cfg.providers.default_scheme,
     )
+
+
+def cmd_ensure(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    urls: list[str] = list(args.urls or [])
+    for file_path in args.file or []:
+        urls.extend(_read_urls_from_file(file_path))
+
+    # Preserve a clear failure for accidental empty invocation.
+    if not urls:
+        print("ensure requires at least one URL or --file", file=sys.stderr)
+        return 2
+
     manager = MirrorManager(cfg)
-    print(manager.ensure(m))
-    return 0
+    queue: list[tuple[str, int, str]] = [(url, 0, "root") for url in urls]
+    seen: set[str] = set()
+    results: list[dict[str, object]] = []
+    failed = 0
+
+    while queue:
+        url, depth, source = queue.pop(0)
+        try:
+            mapping = _map_url_for_ensure(cfg, url)
+        except Exception as e:
+            failed += 1
+            results.append({"url": url, "depth": depth, "source": source, "status": "failed", "error": str(e)})
+            print(f"ensure_failed url={url} depth={depth} error={e}")
+            if not args.continue_on_error:
+                break
+            continue
+
+        if mapping.cache_key in seen:
+            results.append({"url": mapping.remote_url, "depth": depth, "source": source, "status": "skipped", "reason": "duplicate"})
+            if args.verbose:
+                print(f"ensure_skip_duplicate url={mapping.remote_url} depth={depth}")
+            continue
+        seen.add(mapping.cache_key)
+
+        if args.dry_run:
+            results.append({"url": mapping.remote_url, "depth": depth, "source": source, "status": "dry-run"})
+            print(f"ensure_dry_run url={mapping.remote_url} depth={depth} source={source}")
+        else:
+            try:
+                mirror_url = manager.ensure(mapping)
+                results.append({"url": mapping.remote_url, "depth": depth, "source": source, "status": "ok", "mirror": mirror_url})
+                print(f"ensure_ok url={mapping.remote_url} depth={depth} mirror={mirror_url}")
+            except Exception as e:
+                failed += 1
+                results.append({"url": mapping.remote_url, "depth": depth, "source": source, "status": "failed", "error": repr(e)})
+                print(f"ensure_failed url={mapping.remote_url} depth={depth} error={e!r}")
+                if not args.continue_on_error:
+                    break
+                continue
+
+        if args.recursive and depth < args.max_depth and not args.dry_run:
+            try:
+                for sub_path, sub_url in manager.discover_submodule_urls(mapping):
+                    queue.append((sub_url, depth + 1, f"submodule:{sub_path or '<unknown>'}"))
+                    if args.verbose:
+                        print(f"submodule_found parent={mapping.remote_url} path={sub_path or '<unknown>'} url={sub_url} depth={depth + 1}")
+            except Exception as e:
+                failed += 1
+                results.append({"url": mapping.remote_url, "depth": depth, "source": source, "status": "submodule-discovery-failed", "error": repr(e)})
+                print(f"submodule_discovery_failed url={mapping.remote_url} depth={depth} error={e!r}")
+                if not args.continue_on_error:
+                    break
+
+    counts: dict[str, int] = {}
+    for item in results:
+        status = str(item.get("status"))
+        counts[status] = counts.get(status, 0) + 1
+
+    summary = {
+        "seen": len(seen),
+        "total_events": len(results),
+        "ok": counts.get("ok", 0),
+        "failed": failed,
+        "skipped": counts.get("skipped", 0),
+        "dry_run": counts.get("dry-run", 0),
+    }
+    if args.json:
+        _print_json({"summary": summary, "results": results})
+    else:
+        print(
+            "summary "
+            f"seen={summary['seen']} ok={summary['ok']} failed={summary['failed']} "
+            f"skipped={summary['skipped']} dry_run={summary['dry_run']}"
+        )
+    return 1 if failed else 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -358,8 +454,15 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("url")
     m.set_defaults(func=cmd_map)
 
-    e = sub.add_parser("ensure", help="ensure mirror exists for a remote URL")
-    e.add_argument("url")
+    e = sub.add_parser("ensure", help="ensure one or more mirrors exist")
+    e.add_argument("urls", nargs="*", help="remote URLs to ensure")
+    e.add_argument("--file", action="append", help="read remote URLs from a file; blank lines and # comments are ignored")
+    e.add_argument("--recursive", action="store_true", help="discover and ensure submodules from .gitmodules after each successful mirror")
+    e.add_argument("--max-depth", type=int, default=3, help="maximum recursive submodule depth when --recursive is used")
+    e.add_argument("--continue-on-error", action="store_true", help="continue processing remaining URLs after a failure")
+    e.add_argument("--dry-run", action="store_true", help="show what would be ensured without cloning/updating mirrors")
+    e.add_argument("--json", action="store_true", help="print a JSON summary")
+    e.add_argument("--verbose", action="store_true", help="print discovered submodules and duplicate skips")
     e.set_defaults(func=cmd_ensure)
 
     d = sub.add_parser("doctor", help="check config, GitLab API and git tools")

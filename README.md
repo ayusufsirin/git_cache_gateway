@@ -814,10 +814,41 @@ git-cache-gateway doctor
 git-cache-gateway map https://github.com/org/repo.git
 ```
 
-### Ensure a mirror manually
+### Ensure mirrors manually
+
+For a single repository:
 
 ```bash
 git-cache-gateway ensure https://github.com/org/repo.git
+```
+
+For several repositories:
+
+```bash
+git-cache-gateway ensure https://github.com/org/repo.git https://github.com/openssl/openssl.git
+```
+
+From a file, where blank lines and `#` comments are ignored:
+
+```bash
+git-cache-gateway ensure --file repos.txt --continue-on-error
+```
+
+To prepare submodules ahead of time, use recursive ensure. This is an admin/prewarm workflow only; normal runtime submodule cloning is still handled by Git and `url.insteadOf`.
+
+```bash
+git-cache-gateway ensure https://github.com/qemu/qemu.git --recursive --max-depth 3 --continue-on-error
+```
+
+Useful options:
+
+```text
+--file PATH            read repository URLs from a file
+--recursive            discover .gitmodules entries and ensure submodule mirrors
+--max-depth N          maximum recursive submodule depth, default: 3
+--continue-on-error    continue after individual mirror failures
+--dry-run              print planned mirrors without cloning/updating
+--json                 print machine-readable summary
 ```
 
 ### Enforce GitLab visibility
@@ -870,7 +901,7 @@ This retries failures stored in the running gateway process. It does not yet per
 
 * This is intended for homelab, LAN, and internal CI usage, not as a public internet proxy.
 * Private upstream repositories require upstream credential handling, which is not implemented yet.
-* The background job queue is in-memory and is not persisted across container restarts.
+* The active background queue is in-memory; completed/failed job history and mirror status can be persisted with the SQLite state backend.
 * Redirect mode exposes GitLab or upstream URLs directly to clients.
 * The gateway does not delete unused mirrors.
 * Git LFS support is available as an option but should be validated with your repositories before relying on it.
@@ -899,6 +930,12 @@ Before using this with multiple users or CI runners:
 ---
 
 ## Version Notes
+
+### v0.2.21
+
+- Extended `ensure` with batch and recursive prewarm workflows.
+- Added `--file`, `--recursive`, `--max-depth`, `--continue-on-error`, `--dry-run`, and `--json`.
+- Added `.gitmodules` discovery from local bare mirrors for admin prewarming without changing runtime Git submodule behavior.
 
 ### v0.2.20
 
