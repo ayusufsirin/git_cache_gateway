@@ -345,6 +345,73 @@ def cmd_mirror_status(args: argparse.Namespace) -> int:
             print(f"  error={rec.get('last_error')}")
     return 0
 
+def _format_age(seconds: object) -> str:
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return "-"
+    if value < 60:
+        return f"{value:.0f}s"
+    if value < 3600:
+        return f"{value / 60:.1f}m"
+    if value < 86400:
+        return f"{value / 3600:.1f}h"
+    return f"{value / 86400:.1f}d"
+
+
+def _shorten(value: object, width: int) -> str:
+    text = "" if value is None else str(value)
+    if width <= 1 or len(text) <= width:
+        return text
+    return text[: max(0, width - 1)] + "…"
+
+
+def cmd_list_mirrors(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    state = build_state(cfg)
+    if not state.enabled:
+        print("state backend is disabled; set [state].backend = 'sqlite' to use list-mirrors", file=sys.stderr)
+        return 2
+    if args.unhealthy_only and args.healthy_only:
+        print("--unhealthy-only and --healthy-only cannot be used together", file=sys.stderr)
+        return 2
+
+    limit = None if args.all else args.limit
+    records = state.list_mirror_status(
+        limit=limit,
+        unhealthy_only=args.unhealthy_only,
+        healthy_only=args.healthy_only,
+        provider=args.provider,
+        stale_seconds=args.stale_seconds,
+        search=args.search,
+    )
+    payload = {"count": len(records), "mirrors": [record.to_dict() for record in records]}
+    if args.json:
+        _print_json(payload)
+        return 0
+
+    print(f"mirrors={len(records)}")
+    if not records:
+        return 0
+
+    header = f"{'STATE':<9} {'PROVIDER':<15} {'AGE':>8} {'REASON':<18} REMOTE"
+    print(header)
+    print("-" * len(header))
+    for record in records:
+        rec = record.to_dict()
+        state_text = "healthy" if rec.get("healthy") else "unhealthy"
+        provider = _shorten(rec.get("provider"), 15)
+        age = _format_age(rec.get("updated_age_seconds"))
+        reason = _shorten(rec.get("last_reason") or "-", 18)
+        remote = rec.get("remote")
+        print(f"{state_text:<9} {provider:<15} {age:>8} {reason:<18} {remote}")
+        if args.verbose:
+            print(f"  key={rec.get('key')}")
+            print(f"  gitlab_url={rec.get('gitlab_url') or '-'}")
+            if rec.get("last_error"):
+                print(f"  error={rec.get('last_error')}")
+    return 0
+
 def cmd_enforce_visibility(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     visibility = args.visibility or cfg.gitlab.visibility
@@ -617,6 +684,18 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--reason", default="manual-retry")
     rf.add_argument("--json", action="store_true")
     rf.set_defaults(func=cmd_retry_failed)
+
+    lm = sub.add_parser("list-mirrors", help="list persisted mirrors from local state")
+    lm.add_argument("--limit", type=int, default=100, help="maximum mirrors to show; default: 100")
+    lm.add_argument("--all", action="store_true", help="show all mirrors")
+    lm.add_argument("--provider", help="filter by provider, e.g. github.com")
+    lm.add_argument("--unhealthy-only", action="store_true", help="show only unhealthy mirrors")
+    lm.add_argument("--healthy-only", action="store_true", help="show only healthy mirrors")
+    lm.add_argument("--stale-seconds", type=float, help="show mirrors whose state was not updated in this many seconds")
+    lm.add_argument("--search", help="case-insensitive substring search over key, remote URL and GitLab URL")
+    lm.add_argument("--json", action="store_true", help="print JSON output")
+    lm.add_argument("--verbose", action="store_true", help="print key, GitLab URL and last error details")
+    lm.set_defaults(func=cmd_list_mirrors)
 
     ms = sub.add_parser("mirror-status", help="show persisted mirror health/status from the running gateway")
     ms.add_argument("--gateway-url", help="gateway admin base URL; default is GITCACHE_GATEWAY_ADMIN_URL or http://127.0.0.1:<listen_port>")

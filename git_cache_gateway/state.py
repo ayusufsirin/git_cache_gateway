@@ -96,7 +96,16 @@ class GatewayState:
     def list_completed_jobs(self, *, limit: int = 25) -> list[RecentJobRecord]:
         return []
 
-    def list_mirror_status(self, *, limit: int = 25, unhealthy_only: bool = False) -> list[MirrorStatusRecord]:
+    def list_mirror_status(
+        self,
+        *,
+        limit: int | None = 25,
+        unhealthy_only: bool = False,
+        healthy_only: bool = False,
+        provider: str | None = None,
+        stale_seconds: float | None = None,
+        search: str | None = None,
+    ) -> list[MirrorStatusRecord]:
         return []
 
     def upsert_mirror_discovered(
@@ -375,18 +384,42 @@ class SQLiteGatewayState(GatewayState):
             ).fetchall()
         return [self._job_from_row(row, result="success") for row in rows]
 
-    def list_mirror_status(self, *, limit: int = 25, unhealthy_only: bool = False) -> list[MirrorStatusRecord]:
+    def list_mirror_status(
+        self,
+        *,
+        limit: int | None = 25,
+        unhealthy_only: bool = False,
+        healthy_only: bool = False,
+        provider: str | None = None,
+        stale_seconds: float | None = None,
+        search: str | None = None,
+    ) -> list[MirrorStatusRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        if unhealthy_only and healthy_only:
+            raise ValueError("unhealthy_only and healthy_only cannot both be true")
         if unhealthy_only:
             clauses.append("healthy=0")
+        if healthy_only:
+            clauses.append("healthy=1")
+        if provider:
+            clauses.append("provider=?")
+            params.append(provider.lower())
+        if stale_seconds is not None and stale_seconds > 0:
+            clauses.append("updated_at <= ?")
+            params.append(time.time() - float(stale_seconds))
+        if search:
+            pattern = f"%{search.lower()}%"
+            clauses.append("(LOWER(cache_key) LIKE ? OR LOWER(remote_url) LIKE ? OR LOWER(COALESCE(gitlab_url, '')) LIKE ?)")
+            params.extend([pattern, pattern, pattern])
+
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(max(1, int(limit)))
+        sql = "SELECT * FROM mirror_status" + where + " ORDER BY provider ASC, remote_url ASC"
+        if limit is not None and int(limit) > 0:
+            sql += " LIMIT ?"
+            params.append(int(limit))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM mirror_status" + where + " ORDER BY updated_at DESC LIMIT ?",
-                params,
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [self._status_from_row(row) for row in rows]
 
     def upsert_mirror_discovered(
