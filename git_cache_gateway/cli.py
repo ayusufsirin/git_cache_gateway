@@ -13,6 +13,7 @@ from urllib.parse import quote
 from .config import load_config
 from .mirror import MirrorManager
 from .server import run_server
+from .state import build_state
 from .urlmap import map_gateway_path, map_remote_url
 
 
@@ -399,6 +400,129 @@ def cmd_repair_default_branches(args: argparse.Namespace) -> int:
             print(f"  - {err}")
     return 1 if result.get("failed") else 0
 
+def _verify_gitlab_mirror(manager: MirrorManager, mapping) -> tuple[bool, str | None, dict[str, object]]:
+    details: dict[str, object] = {}
+    heads = manager._gitlab_mirror_heads(mapping)
+    advertised = manager._gitlab_advertised_head(mapping)
+    details["heads"] = len(heads)
+    details["advertised_head"] = advertised
+    if not heads:
+        return False, "no_heads", details
+    if not advertised:
+        return False, "missing_advertised_head", details
+    if advertised not in heads:
+        return False, f"advertised_head_not_in_heads:{advertised}", details
+    return True, None, details
+
+
+def cmd_sync_state(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    manager = MirrorManager(cfg)
+    state = build_state(cfg)
+    if not state.enabled:
+        print("state backend is disabled; set [state].backend = 'sqlite' to use sync-state", file=sys.stderr)
+        return 2
+
+    result: dict[str, object] = {
+        "seen": 0,
+        "inserted": 0,
+        "updated": 0,
+        "healthy": 0,
+        "unhealthy": 0,
+        "repaired": 0,
+        "skipped": 0,
+        "failed": 0,
+        "errors": [],
+    }
+    records: list[dict[str, object]] = []
+    errors: list[str] = []
+
+    for mapping in manager.iter_gitlab_mirror_mappings():
+        result["seen"] = int(result["seen"]) + 1
+        record: dict[str, object] = {
+            "key": mapping.cache_key,
+            "remote": mapping.remote_url,
+            "gitlab_url": mapping.gitlab_http_url,
+            "provider": mapping.provider,
+        }
+        try:
+            healthy: bool | None = True
+            error: str | None = None
+            reason = "sync-state"
+
+            if args.repair_default_branches:
+                before = None
+                try:
+                    before = manager._gitlab_advertised_head(mapping)
+                except Exception:
+                    before = None
+                ok = manager.repair_gitlab_default_branch(mapping, use_upstream=not args.no_upstream)
+                after = None
+                try:
+                    after = manager._gitlab_advertised_head(mapping)
+                except Exception:
+                    after = None
+                record["repair_ok"] = ok
+                record["advertised_head_before"] = before
+                record["advertised_head_after"] = after
+                if ok and before != after:
+                    result["repaired"] = int(result["repaired"]) + 1
+
+            if args.verify:
+                healthy, error, details = _verify_gitlab_mirror(manager, mapping)
+                record.update(details)
+                reason = "sync-state-verify"
+
+            action = state.upsert_mirror_discovered(
+                mapping,
+                healthy=healthy,
+                error=error,
+                reason=reason,
+            )
+            record["status"] = action
+            record["healthy"] = healthy
+            if error:
+                record["error"] = error
+
+            if action == "inserted":
+                result["inserted"] = int(result["inserted"]) + 1
+            elif action == "updated":
+                result["updated"] = int(result["updated"]) + 1
+            else:
+                result["skipped"] = int(result["skipped"]) + 1
+
+            if healthy is False:
+                result["unhealthy"] = int(result["unhealthy"]) + 1
+            else:
+                result["healthy"] = int(result["healthy"]) + 1
+
+            records.append(record)
+            if args.verbose and not args.json:
+                state_text = "healthy" if healthy is not False else "unhealthy"
+                extra = f" error={error}" if error else ""
+                print(f"sync_state_{action} key={mapping.cache_key} state={state_text}{extra}")
+        except Exception as e:
+            result["failed"] = int(result["failed"]) + 1
+            msg = f"{mapping.gitlab_full_path}: {e!r}"
+            errors.append(msg)
+            records.append({**record, "status": "failed", "error": repr(e)})
+            if not args.continue_on_error:
+                break
+
+    result["errors"] = errors
+    payload = {"summary": result, "records": records}
+    if args.json:
+        _print_json(payload)
+    else:
+        for key in ("seen", "inserted", "updated", "healthy", "unhealthy", "repaired", "skipped", "failed"):
+            print(f"{key}={result[key]}")
+        if errors:
+            print("errors:")
+            for err in errors:
+                print(f"  - {err}")
+    return 1 if result.get("failed") else 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     run_server(cfg)
@@ -500,6 +624,15 @@ def build_parser() -> argparse.ArgumentParser:
     ms.add_argument("--unhealthy-only", action="store_true")
     ms.add_argument("--json", action="store_true")
     ms.set_defaults(func=cmd_mirror_status)
+
+    ss = sub.add_parser("sync-state", help="rebuild SQLite mirror status from existing GitLab mirror projects")
+    ss.add_argument("--verify", action="store_true", help="verify each discovered mirror with git ls-remote before marking it healthy")
+    ss.add_argument("--repair-default-branches", action="store_true", help="repair advertised HEAD/default_branch while syncing")
+    ss.add_argument("--no-upstream", action="store_true", help="do not contact upstream providers during default-branch repair")
+    ss.add_argument("--continue-on-error", action="store_true", help="continue syncing after a project-level failure")
+    ss.add_argument("--json", action="store_true", help="print JSON output")
+    ss.add_argument("--verbose", action="store_true", help="print each inserted/updated mirror")
+    ss.set_defaults(func=cmd_sync_state)
 
     s = sub.add_parser("serve", help="run the HTTP cache gateway")
     s.set_defaults(func=cmd_serve)

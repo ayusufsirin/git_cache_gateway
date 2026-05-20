@@ -99,6 +99,17 @@ class GatewayState:
     def list_mirror_status(self, *, limit: int = 25, unhealthy_only: bool = False) -> list[MirrorStatusRecord]:
         return []
 
+    def upsert_mirror_discovered(
+        self,
+        mapping: RepoMapping,
+        *,
+        healthy: bool | None,
+        error: str | None,
+        reason: str = "sync-state",
+        updated_at: float | None = None,
+    ) -> str:
+        return "disabled"
+
     def close(self) -> None:
         return None
 
@@ -377,6 +388,39 @@ class SQLiteGatewayState(GatewayState):
                 params,
             ).fetchall()
         return [self._status_from_row(row) for row in rows]
+
+    def upsert_mirror_discovered(
+        self,
+        mapping: RepoMapping,
+        *,
+        healthy: bool | None,
+        error: str | None,
+        reason: str = "sync-state",
+        updated_at: float | None = None,
+    ) -> str:
+        """Insert/update mirror_status from GitLab-discovered mirrors.
+
+        This is used to rebuild SQLite state after state.db is deleted while
+        the GitLab mirror registry still exists. It deliberately does not
+        create a mirror_jobs row because no mirror operation happened.
+        """
+        now = time.time() if updated_at is None else updated_at
+        with self._lock, self._conn:
+            current = self._conn.execute(
+                "SELECT cache_key FROM mirror_status WHERE cache_key=?",
+                (mapping.cache_key,),
+            ).fetchone()
+            self._upsert_status(
+                cache_key=mapping.cache_key,
+                remote_url=mapping.remote_url,
+                provider=mapping.provider,
+                gitlab_url=mapping.gitlab_http_url,
+                last_reason=reason,
+                last_error=error if error is not None else "",
+                healthy=healthy,
+                updated_at=now,
+            )
+            return "inserted" if current is None else "updated"
 
     @staticmethod
     def _job_from_row(row: sqlite3.Row, *, result: str) -> RecentJobRecord:
