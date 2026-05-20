@@ -214,11 +214,28 @@ class GitCacheGatewayHandler(BaseHTTPRequestHandler):
             return
 
 
-        if parsed_req.path in {"/mirror-status", "/admin/mirror-status"}:
+        if parsed_req.path in {"/mirror-status", "/admin/mirror-status", "/mirrors", "/admin/mirrors"}:
             params = parse_qs(parsed_req.query)
-            limit = self._query_int(params, "limit", default=25) or 25
+            limit_raw = self._query_one(params, "limit")
+            limit = None if (limit_raw or "").lower() in {"0", "all", "none"} else (self._query_int(params, "limit", default=25) or 25)
             unhealthy_only = (self._query_one(params, "unhealthy_only") or "").lower() in {"1", "true", "yes"}
-            records = self.state.list_mirror_status(limit=limit, unhealthy_only=unhealthy_only) if self.state.enabled else []
+            healthy_only = (self._query_one(params, "healthy_only") or "").lower() in {"1", "true", "yes"}
+            provider = self._query_one(params, "provider")
+            search = self._query_one(params, "search")
+            stale_raw = self._query_one(params, "stale_seconds")
+            stale_seconds = float(stale_raw) if stale_raw else None
+            records = (
+                self.state.list_mirror_status(
+                    limit=limit,
+                    unhealthy_only=unhealthy_only,
+                    healthy_only=healthy_only,
+                    provider=provider,
+                    stale_seconds=stale_seconds,
+                    search=search,
+                )
+                if self.state.enabled
+                else []
+            )
             payload = {"ok": True, "version": __version__, "mirror_status": [r.to_dict() for r in records]}
             status_for_metrics = 200
             self._send_json(200, payload)

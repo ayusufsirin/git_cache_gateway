@@ -434,6 +434,24 @@ git-cache-gateway mirror-status
 git-cache-gateway mirror-status --unhealthy-only
 ```
 
+For a friendlier inventory view, use `list-mirrors`. It reads SQLite state directly, so it is useful inside the gateway container even if the HTTP server is not reachable:
+
+```bash
+git-cache-gateway list-mirrors
+git-cache-gateway list-mirrors --provider github.com
+git-cache-gateway list-mirrors --unhealthy-only
+git-cache-gateway list-mirrors --stale-seconds 604800
+git-cache-gateway list-mirrors --search qemu --verbose
+git-cache-gateway list-mirrors --all --json
+```
+
+The same filters are available through the HTTP inventory endpoint:
+
+```bash
+curl 'http://localhost:8080/mirrors?provider=github.com&limit=100' | jq
+curl 'http://localhost:8080/mirrors?unhealthy_only=true' | jq
+```
+
 Failed/completed job history and mirror health are persisted when `[state].backend = "sqlite"`, so `failed-jobs`, `retry-failed`, `/failed-jobs`, and `/statusz` remain useful after container restarts. Set `[state].backend = "none"` to keep only in-memory history.
 
 ---
@@ -966,10 +984,23 @@ Command boundaries:
 ensure                  create/update mirrors from upstream URLs
 repair-default-branches fix GitLab default_branch / advertised HEAD
 sync-state              rebuild SQLite mirror status from existing GitLab mirrors
-mirror-status           read persisted SQLite mirror status
+mirror-status           read persisted SQLite mirror status through the running gateway
+list-mirrors            inventory persisted mirrors directly from SQLite
 ```
 
 ## Version Notes
+
+### v0.2.23
+
+- Added `git-cache-gateway list-mirrors` for SQLite-backed mirror inventory.
+- Added provider, health, staleness, search, verbose and JSON filters.
+- Added `/mirrors` HTTP endpoint with matching filters.
+
+### v0.2.22
+
+- Added `git-cache-gateway sync-state` to rebuild SQLite mirror status from existing GitLab mirror projects.
+- Added `--verify`, `--repair-default-branches`, `--no-upstream`, `--continue-on-error`, `--json`, and `--verbose` options.
+
 
 ### v0.2.21
 
