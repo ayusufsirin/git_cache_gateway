@@ -33,6 +33,7 @@ lockdir = "/var/lock/git-cache-gateway"
 update_if_older_than_seconds = 3600
 fail_on_update_error = false
 enable_lfs = false
+lfs_missing_policy = "allow_incomplete"
 
 [git]
 # Git smart-HTTP tuning for background mirror clone/update/push jobs.

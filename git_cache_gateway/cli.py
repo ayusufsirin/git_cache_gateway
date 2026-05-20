@@ -55,7 +55,8 @@ lockdir = "/var/lock/git-cache-gateway"
 update_if_older_than_seconds = 3600
 # false means: if update fails but GitLab mirror exists, continue using local mirror.
 fail_on_update_error = false
-# enable only after git-lfs is installed and tested.
+# Set true to proactively fetch/push Git LFS objects before pushing refs.
+# When false, the gateway still auto-recovers if GitLab rejects a push because LFS objects are missing.
 enable_lfs = false
 
 [server]
