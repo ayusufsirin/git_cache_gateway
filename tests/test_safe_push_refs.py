@@ -38,3 +38,19 @@ def test_safe_push_refspecs_excludes_hidden_and_head_refs(tmp_path, monkeypatch)
     assert all("refs/merge-requests" not in spec for spec in refspecs)
     assert all("refs/heads/HEAD" not in spec for spec in refspecs)
     assert "refs/heads/HEAD" in skipped
+
+
+def test_push_refspec_branch_extraction_and_protected_error(monkeypatch):
+    monkeypatch.setenv("GITCACHE_GITLAB_TOKEN", "dummy")
+    manager = MirrorManager(Config(gitlab=GitLabConfig(base_url="https://gitlab.example.local")))
+
+    batch = [
+        "+refs/heads/main:refs/heads/main",
+        "+refs/heads/feature/test:refs/heads/feature/test",
+        "+refs/tags/v1:refs/tags/v1",
+    ]
+
+    assert manager._branches_in_refspec_batch(batch) == ["main", "feature/test"]
+    assert manager._protected_branch_push_error(
+        "remote: GitLab: You are not allowed to force push code to a protected branch on this project."
+    )

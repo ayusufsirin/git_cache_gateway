@@ -32,6 +32,8 @@ class MirrorManager:
     avoid blocking clients on expensive upstream clone/push operations.
     """
 
+    INIT_BRANCH = "__git_cache_gateway_init__"
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.gitlab = GitLabAPI(cfg.gitlab, cfg.token, cfg.tls)
@@ -172,6 +174,9 @@ class MirrorManager:
         stamp = self._stamp_path(mapping)
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.touch()
+
+    def _is_gateway_init_branch(self, branch: str | None) -> bool:
+        return bool(branch and branch.startswith(self.INIT_BRANCH))
 
     def _local_mirror_is_git_repo(self, mirror_dir: Path) -> bool:
         return (mirror_dir / "config").exists() and (mirror_dir / "objects").exists()
@@ -346,7 +351,7 @@ class MirrorManager:
         if not gitlab_heads:
             return None
 
-        if project_default in gitlab_heads:
+        if project_default in gitlab_heads and not self._is_gateway_init_branch(project_default):
             return project_default
 
         if use_upstream:
@@ -549,7 +554,61 @@ class MirrorManager:
         for index in range(0, len(values), size):
             yield values[index : index + size]
 
-    def _push_local_mirror_to_gitlab(self, mapping: RepoMapping) -> None:
+    @staticmethod
+    def _protected_branch_push_error(stderr: str) -> bool:
+        text = stderr.lower()
+        return "protected branch" in text or "not allowed to force push" in text
+
+    @staticmethod
+    def _branches_in_refspec_batch(batch: list[str]) -> list[str]:
+        branches: list[str] = []
+        for spec in batch:
+            if spec.startswith("+"):
+                spec = spec[1:]
+            if ":" not in spec:
+                continue
+            _src, dst = spec.split(":", 1)
+            prefix = "refs/heads/"
+            if not dst.startswith(prefix):
+                continue
+            branch = dst[len(prefix) :]
+            if branch and branch not in branches:
+                branches.append(branch)
+        return branches
+
+    def _try_unprotect_push_branches(self, mapping: RepoMapping, project, batch: list[str]) -> None:
+        if project is None:
+            project = self.gitlab.get_project(mapping.gitlab_full_path)
+        if project is None:
+            self._mirror_log("mirror_push_unprotect_skip project_missing remote=%s project=%s", mapping.remote_url, mapping.gitlab_full_path)
+            return
+        for branch in self._branches_in_refspec_batch(batch):
+            err = self.gitlab.try_unprotect_branch(project.id, branch)
+            if err is None:
+                self._mirror_log("mirror_push_unprotect_branch remote=%s project=%s branch=%s", mapping.remote_url, mapping.gitlab_full_path, branch)
+            else:
+                self._mirror_log("mirror_push_unprotect_branch_failed remote=%s project=%s branch=%s error=%s", mapping.remote_url, mapping.gitlab_full_path, branch, err)
+
+    def _cleanup_init_branch(self, mapping: RepoMapping, project, desired_branch: str | None) -> None:
+        if project is None or not desired_branch or desired_branch == self.INIT_BRANCH:
+            return
+        try:
+            heads = self._gitlab_mirror_heads(mapping)
+        except Exception as e:
+            self._mirror_log("mirror_init_branch_cleanup_heads_failed remote=%s project=%s error=%r", mapping.remote_url, mapping.gitlab_full_path, e)
+            return
+        if self.INIT_BRANCH not in heads:
+            return
+        err = self.gitlab.try_unprotect_branch(project.id, self.INIT_BRANCH)
+        if err is not None:
+            self._mirror_log("mirror_init_branch_unprotect_failed remote=%s project=%s branch=%s error=%s", mapping.remote_url, mapping.gitlab_full_path, self.INIT_BRANCH, err)
+        try:
+            self.gitlab.delete_branch(project.id, self.INIT_BRANCH)
+            self._mirror_log("mirror_init_branch_deleted remote=%s project=%s branch=%s", mapping.remote_url, mapping.gitlab_full_path, self.INIT_BRANCH)
+        except Exception as e:
+            self._mirror_log("mirror_init_branch_delete_failed remote=%s project=%s branch=%s error=%r", mapping.remote_url, mapping.gitlab_full_path, self.INIT_BRANCH, e)
+
+    def _push_local_mirror_to_gitlab(self, mapping: RepoMapping, *, project=None) -> None:
         mirror_dir = self.local_mirror_dir(mapping)
         push_url = inject_basic_auth(
             mapping.gitlab_http_url,
@@ -574,7 +633,26 @@ class MirrorManager:
             self._mirror_log("mirror_push_skip_ref_more remote=%s count=%s", mapping.remote_url, len(skipped) - 20)
 
         for batch_no, batch in enumerate(self._batches(refspecs), start=1):
-            result = self._run_git_with_retries(["push", push_url, *batch], context=f"push {mapping.remote_url} batch={batch_no}", cwd=mirror_dir, env_extra=git_env)
+            result = self._run_git_with_retries(
+                ["push", push_url, *batch],
+                context=f"push {mapping.remote_url} batch={batch_no}",
+                cwd=mirror_dir,
+                env_extra=git_env,
+            )
+            if result.returncode != 0 and self._protected_branch_push_error(result.stderr):
+                self._mirror_log(
+                    "mirror_push_protected_branch_recovery remote=%s project=%s batch=%s",
+                    mapping.remote_url,
+                    mapping.gitlab_full_path,
+                    batch_no,
+                )
+                self._try_unprotect_push_branches(mapping, project, batch)
+                result = self._run_git_with_retries(
+                    ["push", push_url, *batch],
+                    context=f"push-after-unprotect {mapping.remote_url} batch={batch_no}",
+                    cwd=mirror_dir,
+                    env_extra=git_env,
+                )
             if result.returncode != 0:
                 raise MirrorError(
                     f"Failed to push mirror refs to GitLab {mapping.gitlab_http_url} batch={batch_no}\n"
@@ -606,11 +684,13 @@ class MirrorManager:
             self._clone_or_update_local_mirror(mapping)
             mirror_dir = self.local_mirror_dir(mapping)
             default_branch = self._local_mirror_default_branch(mirror_dir)
+            project_exists = self.gitlab.get_project(mapping.gitlab_full_path) is not None
+            init_branch = self.INIT_BRANCH if default_branch and not project_exists else default_branch
             project = self.gitlab.ensure_empty_project(
                 mapping.gitlab_full_path,
                 self.cfg.gitlab.visibility,
-                default_branch=default_branch,
-                initialize_with_readme=bool(default_branch),
+                default_branch=init_branch,
+                initialize_with_readme=bool(init_branch and not project_exists),
             )
             if project.visibility != self.cfg.gitlab.visibility:
                 self._mirror_log(
@@ -621,7 +701,8 @@ class MirrorManager:
                     project.visibility,
                     self.cfg.gitlab.strict_visibility,
                 )
-            self._push_local_mirror_to_gitlab(mapping)
+            self._push_local_mirror_to_gitlab(mapping, project=project)
+            self._cleanup_init_branch(mapping, project, default_branch)
             self._touch_stamp(mapping)
             self._mirror_log("mirror_job_done reason=%s remote=%s project=%s", reason, mapping.remote_url, mapping.gitlab_full_path)
             return mapping.gitlab_http_url
